@@ -17,7 +17,7 @@ import ipaddress
 import logging
 import os
 import sys
-from typing import Optional, List, Dict, Set
+from typing import Optional, List, Dict
 
 import requests
 from alibabacloud_ecs20140526.client import Client as EcsClient
@@ -288,6 +288,33 @@ class SecurityGroupManager:
             logger.error(f"添加规则失败: {e}")
             return False
 
+    def modify_rule_ip(self, rule_id: str, ip: str, port_range: str) -> bool:
+        """
+        通过规则ID原地更新一条安全组入方向规则。
+
+        使用 ModifySecurityGroupRule 可以避免先删除旧规则后再添加新规则造成的
+        短暂访问中断。
+        """
+        cidr_ip = f"{ip}/32"
+        request = ecs_models.ModifySecurityGroupRuleRequest(
+            security_group_id=self.config.security_group_id,
+            security_group_rule_id=rule_id,
+            region_id=self.config.region_id,
+            source_cidr_ip=cidr_ip,
+        )
+
+        try:
+            runtime = util_models.RuntimeOptions(read_timeout=30000, connect_timeout=10000, no_proxy="*")
+            self.client.modify_security_group_rule_with_options(request, runtime)
+            logger.info(
+                f"已更新规则: {rule_id} -> "
+                f"{self.config.ip_protocol} {port_range} <- {cidr_ip}"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"更新规则 {rule_id} 失败: {e}")
+            return False
+
     def update_security_group(self, current_ip: str, dry_run: bool = False) -> dict:
         """
         更新安全组规则的核心逻辑
@@ -295,14 +322,15 @@ class SecurityGroupManager:
         策略：
         1. 获取所有带自动标记的入方向规则
         2. 按端口分组，对每个端口：
-           - 如果当前IP已有规则 → 保留
-           - 如果存在其他IP的规则 → 去重（同一IP只保留一条）
-           - 如果当前IP没有规则 → 添加
-        3. 收集需要删除的规则ID，批量删除
+           - 已有完全匹配的当前IP规则 → 保留一条
+           - 只有旧IP规则 → 原地修改其中一条为当前IP
+           - 没有规则 → 添加一条
+           - 删除该端口下其余带自动标记的历史/重复规则
+        3. 只有在保留、修改或新增目标规则成功后，才删除多余规则
 
         返回操作统计
         """
-        stats = {"added": 0, "removed": 0, "skipped": 0, "errors": 0}
+        stats = {"added": 0, "modified": 0, "removed": 0, "skipped": 0, "errors": 0}
         current_cidr = f"{current_ip}/32"
 
         # 解析端口列表为阿里云 port_range 格式
@@ -319,57 +347,95 @@ class SecurityGroupManager:
                 rules_by_port[pr] = []
             rules_by_port[pr].append(rule)
 
-        # 收集需要删除的规则ID
-        rule_ids_to_remove: List[str] = []
-
         for port_range in port_ranges:
             port_rules = rules_by_port.get(port_range, [])
+            desired_rules = [
+                rule for rule in port_rules
+                if rule["source_cidr_ip"] == current_cidr
+                and rule["ip_protocol"].lower() == self.config.ip_protocol.lower()
+                and rule["policy"].lower() == self.config.policy.lower()
+            ]
+            reusable_rules = [
+                rule for rule in port_rules
+                if rule.get("security_group_rule_id")
+                and rule["ip_protocol"].lower() == self.config.ip_protocol.lower()
+                and rule["policy"].lower() == self.config.policy.lower()
+            ]
 
-            # 检查当前IP是否已有规则
-            current_ip_has_rule = any(r["source_cidr_ip"] == current_cidr for r in port_rules)
+            keep_rule: Optional[Dict] = None
+            target_ready = False
 
-            if current_ip_has_rule:
-                # 当前IP已有规则，检查是否有重复IP需要去重
-                seen_ips: Set[str] = set()
-                for rule in port_rules:
-                    ip_cidr = rule["source_cidr_ip"]
-                    if ip_cidr in seen_ips:
-                        # 重复IP规则，标记删除
-                        rule_id = rule.get("security_group_rule_id", "")
-                        if dry_run:
-                            logger.info(f"[试运行] 将删除重复规则: {rule['ip_protocol']} "
-                                        f"{rule['port_range']} <- {ip_cidr} (ID: {rule_id})")
-                            stats["removed"] += 1
-                        else:
-                            if rule_id:
-                                rule_ids_to_remove.append(rule_id)
-                                stats["removed"] += 1
-                            else:
-                                logger.warning(f"规则缺少 rule_id，无法删除: {rule}")
-                                stats["errors"] += 1
-                    else:
-                        seen_ips.add(ip_cidr)
-                        if ip_cidr == current_cidr:
-                            stats["skipped"] += 1
-                            logger.debug(f"规则已存在，无需更新: {port_range} <- {current_cidr}")
-                        else:
-                            logger.debug(f"保留历史IP规则: {port_range} <- {ip_cidr}")
-            else:
-                # 当前IP没有规则，需要添加
+            if desired_rules:
+                keep_rule = desired_rules[0]
+                target_ready = True
+                stats["skipped"] += 1
+                logger.debug(f"规则已存在，无需更新: {port_range} <- {current_cidr}")
+            elif reusable_rules:
+                # 优先复用有规则ID的历史规则，原地修改为当前IP。
+                keep_rule = reusable_rules[0]
+                rule_id = keep_rule["security_group_rule_id"]
+                if dry_run:
+                    logger.info(
+                        f"[试运行] 将更新规则: {rule_id} -> "
+                        f"{self.config.ip_protocol} {port_range} <- {current_cidr}"
+                    )
+                    stats["modified"] += 1
+                    target_ready = True
+                elif self.modify_rule_ip(rule_id, current_ip, port_range):
+                    stats["modified"] += 1
+                    target_ready = True
+                else:
+                    stats["errors"] += 1
+
+            if not desired_rules and not reusable_rules:
+                # 没有可安全复用的规则（包括协议/策略发生变化），先添加目标规则。
                 if dry_run:
                     logger.info(f"[试运行] 将添加规则: {self.config.ip_protocol} "
                                 f"{port_range} <- {current_cidr}")
                     stats["added"] += 1
+                    target_ready = True
                 else:
                     if self.authorize_rule(current_ip, port_range):
                         stats["added"] += 1
+                        target_ready = True
                     else:
                         stats["errors"] += 1
 
-        # 批量删除重复规则
-        if rule_ids_to_remove and not dry_run:
-            if not self.revoke_rules_by_ids(rule_ids_to_remove):
-                stats["errors"] += len(rule_ids_to_remove)
+            # 目标规则就绪后，删除同端口下其余所有自动管理规则。
+            if target_ready:
+                keep_rule_id = keep_rule.get("security_group_rule_id") if keep_rule else None
+                redundant_rules = [
+                    rule for rule in port_rules
+                    if rule.get("security_group_rule_id") != keep_rule_id
+                ]
+                redundant_ids = [
+                    rule["security_group_rule_id"]
+                    for rule in redundant_rules
+                    if rule.get("security_group_rule_id")
+                ]
+                missing_id_count = len(redundant_rules) - len(redundant_ids)
+
+                if missing_id_count:
+                    logger.warning(
+                        f"端口 {port_range} 有 {missing_id_count} 条多余规则缺少 rule_id，无法删除"
+                    )
+                    stats["errors"] += missing_id_count
+
+                if redundant_ids:
+                    if dry_run:
+                        for rule in redundant_rules:
+                            if rule.get("security_group_rule_id"):
+                                logger.info(
+                                    f"[试运行] 将删除历史/重复规则: "
+                                    f"{rule['ip_protocol']} {rule['port_range']} "
+                                    f"<- {rule['source_cidr_ip']} "
+                                    f"(ID: {rule['security_group_rule_id']})"
+                                )
+                        stats["removed"] += len(redundant_ids)
+                    elif self.revoke_rules_by_ids(redundant_ids):
+                        stats["removed"] += len(redundant_ids)
+                    else:
+                        stats["errors"] += len(redundant_ids)
 
         return stats
 
@@ -440,9 +506,10 @@ def main():
 
     # 输出统计
     logger.info("-" * 50)
-    logger.info(f"操作完成 - 添加: {stats['added']}, 删除: {stats['removed']}, "
+    logger.info(f"操作完成 - 添加: {stats['added']}, 更新: {stats['modified']}, "
+                f"删除: {stats['removed']}, "
                 f"跳过: {stats['skipped']}, 错误: {stats['errors']}")
-    if stats["added"] == 0 and stats["removed"] == 0:
+    if stats["added"] == 0 and stats["modified"] == 0 and stats["removed"] == 0:
         logger.info("当前IP已在安全组中，无需更新")
     logger.info("=" * 50)
 
