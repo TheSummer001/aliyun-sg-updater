@@ -15,7 +15,6 @@ import argparse
 import configparser
 import ipaddress
 import logging
-import os
 import sys
 from typing import Optional, List, Dict
 
@@ -49,41 +48,22 @@ logger = logging.getLogger("sg_updater")
 class Config:
     """配置管理"""
 
-    def __init__(self, config_path: str):
-        if not os.path.exists(config_path):
-            raise FileNotFoundError(
-                f"配置文件不存在: {config_path}\n"
-                f"请复制 config.ini.example 为 config.ini 并填入你的配置"
-            )
+    def __init__(self, settings: configparser.ConfigParser, section: str):
+        self._cp = settings
+        self.name = section
+        self.access_key_id = settings.get(section, "access_key_id")
+        self.access_key_secret = settings.get(section, "access_key_secret")
+        self.security_group_id = settings.get(section, "security_group_id")
+        self.region_id = settings.get(section, "region_id")
 
-        self._cp = configparser.ConfigParser()
-        self._cp.read(config_path, encoding="utf-8")
+        rules = "security_group" if section == "aliyun" else section
+        self.rule_description = settings.get(rules, "rule_description", fallback="auto-update")
+        self.policy = settings.get(rules, "policy", fallback="accept")
+        self.nic_type = settings.get(rules, "nic_type", fallback="internet")
+        self.ports = settings.get(rules, "ports", fallback="22")
+        self.ip_protocol = settings.get(rules, "ip_protocol", fallback="tcp")
 
-        # 阿里云凭证
-        self.access_key_id = self._cp.get("aliyun", "access_key_id")
-        self.access_key_secret = self._cp.get("aliyun", "access_key_secret")
-        self.security_group_id = self._cp.get("aliyun", "security_group_id")
-        self.region_id = self._cp.get("aliyun", "region_id")
-
-        # 安全组规则参数
-        self.rule_description = self._cp.get("security_group", "rule_description", fallback="auto-update")
-        self.policy = self._cp.get("security_group", "policy", fallback="accept")
-        self.nic_type = self._cp.get("security_group", "nic_type", fallback="internet")
-        self.ports = self._cp.get("security_group", "ports", fallback="22")
-        self.ip_protocol = self._cp.get("security_group", "ip_protocol", fallback="tcp")
-
-        # IP检测
-        api_urls_str = self._cp.get(
-            "ip_detection", "api_urls",
-            fallback="https://api.ipify.org,https://myip.ipip.net,https://ifconfig.me,https://ip.sb"
-        )
-        self.api_urls = [u.strip() for u in api_urls_str.split(",") if u.strip()]
-        self.timeout = self._cp.getint("ip_detection", "timeout", fallback=10)
-
-        # 日志
-        self.log_level = self._cp.get("log", "level", fallback="INFO")
-        self.log_file = self._cp.get("log", "file_path", fallback="")
-
+        self.manage_icmp = settings.getboolean(rules, "manage_icmp", fallback=False)
         self._validate()
 
     def _validate(self):
@@ -96,7 +76,7 @@ class Config:
         }
         for name, value in required_fields.items():
             if not value or value.startswith("YOUR_"):
-                raise ValueError(f"配置项 [aliyun] {name} 未设置，请编辑 config.ini")
+                raise ValueError(f"配置项 [{self.name}] {name} 未设置，请在本地配置文件中填写")
 
         if not self.ports:
             raise ValueError("配置项 [security_group] ports 未设置")
@@ -133,13 +113,15 @@ def get_public_ip(api_urls: List[str], timeout: int = 10) -> str:
             logger.debug(f"尝试通过 {url} 获取公网IP...")
             headers = url_headers.get(url, default_headers)
             # 禁用代理，直连获取真实公网IP（避免全局代理返回代理服务器IP）
-            no_proxy = {"http": None, "https": None}
-            resp = requests.get(url, headers=headers, timeout=timeout, proxies=no_proxy)
+            with requests.Session() as session:
+                session.trust_env = False
+                resp = session.get(url, headers=headers, timeout=timeout)
             resp.raise_for_status()
             ip = resp.text.strip()
 
             # 验证是否为合法的IPv4地址
-            ipaddress.ip_address(ip)
+            if not ipaddress.IPv4Address(ip).is_global:
+                raise ValueError("需要公网 IPv4 地址")
             logger.info(f"获取公网IP成功: {ip} (via {url})")
             return ip
         except requests.RequestException as e:
@@ -171,7 +153,7 @@ class SecurityGroupManager:
         config.endpoint = f"ecs.{self.config.region_id}.aliyuncs.com"
         return EcsClient(config)
 
-    def get_auto_rules(self) -> List[Dict]:
+    def get_auto_rules(self, current_cidr: str) -> List[Dict]:
         """
         获取安全组中带有自动标记描述的所有入方向规则
         返回规则列表，每条规则包含关键信息（含 SecurityGroupRuleId）
@@ -188,7 +170,16 @@ class SecurityGroupManager:
             permissions = response.body.permissions.permission
 
             auto_rules = []
-            for rule in permissions:
+            for rule in permissions or []:
+                if (rule.description != self.config.rule_description
+                        and (rule.policy or "").lower() == "accept"
+                        and rule.source_cidr_ip != current_cidr):
+                    logger.warning(
+                        "请核查其他入站放行规则 %s：协议 %s，端口 %s，来源 %s；"
+                        "该规则可能允许其他来源访问。",
+                        rule.security_group_rule_id, rule.ip_protocol, rule.port_range,
+                        rule.source_cidr_ip or "IPv6、安全组或其他来源",
+                    )
                 # 只筛选带自动标记的规则
                 if rule.description == self.config.rule_description:
                     auto_rules.append({
@@ -252,7 +243,7 @@ class SecurityGroupManager:
             logger.error(f"删除规则 {rule_id} 失败: {e}")
             return False
 
-    def authorize_rule(self, ip: str, port_range: str) -> bool:
+    def authorize_rule(self, ip: str, protocol: str, port_range: str) -> bool:
         """
         添加一条安全组入方向规则
         """
@@ -260,7 +251,7 @@ class SecurityGroupManager:
 
         # 构造 Permissions 中的单条规则
         permission = ecs_models.AuthorizeSecurityGroupRequestPermissions(
-            ip_protocol=self.config.ip_protocol,
+            ip_protocol=protocol,
             port_range=port_range,
             source_cidr_ip=cidr_ip,
             policy=self.config.policy,
@@ -277,18 +268,18 @@ class SecurityGroupManager:
         try:
             runtime = util_models.RuntimeOptions(read_timeout=30000, connect_timeout=10000, no_proxy="*")
             self.client.authorize_security_group_with_options(request, runtime)
-            logger.info(f"已添加规则: {self.config.ip_protocol} {port_range} <- {cidr_ip}")
+            logger.info(f"已添加规则: {protocol} {port_range} <- {cidr_ip}")
             return True
         except Exception as e:
             # 如果规则已存在，阿里云会返回 InvalidPermission.Duplicate 错误
             error_str = str(e)
             if "InvalidPermission.Duplicate" in error_str or "already exist" in error_str.lower():
-                logger.info(f"规则已存在，跳过: {self.config.ip_protocol} {port_range} <- {cidr_ip}")
+                logger.info(f"规则已存在，跳过: {protocol} {port_range} <- {cidr_ip}")
                 return True
             logger.error(f"添加规则失败: {e}")
             return False
 
-    def modify_rule_ip(self, rule_id: str, ip: str, port_range: str) -> bool:
+    def modify_rule_ip(self, rule_id: str, ip: str, protocol: str, port_range: str) -> bool:
         """
         通过规则ID原地更新一条安全组入方向规则。
 
@@ -308,7 +299,7 @@ class SecurityGroupManager:
             self.client.modify_security_group_rule_with_options(request, runtime)
             logger.info(
                 f"已更新规则: {rule_id} -> "
-                f"{self.config.ip_protocol} {port_range} <- {cidr_ip}"
+                f"{protocol} {port_range} <- {cidr_ip}"
             )
             return True
         except Exception as e:
@@ -333,32 +324,22 @@ class SecurityGroupManager:
         stats = {"added": 0, "modified": 0, "removed": 0, "skipped": 0, "errors": 0}
         current_cidr = f"{current_ip}/32"
 
-        # 解析端口列表为阿里云 port_range 格式
-        port_ranges = self._parse_port_ranges()
+        targets = [(self.config.ip_protocol.lower(), port) for port in self._parse_port_ranges()]
+        if self.config.manage_icmp:
+            targets.append(("icmp", "-1/-1"))
 
-        # 获取现有自动管理规则
-        existing_rules = self.get_auto_rules()
-
-        # 按端口范围分组
-        rules_by_port: Dict[str, List[Dict]] = {}
-        for rule in existing_rules:
-            pr = rule["port_range"]
-            if pr not in rules_by_port:
-                rules_by_port[pr] = []
-            rules_by_port[pr].append(rule)
-
-        for port_range in port_ranges:
-            port_rules = rules_by_port.get(port_range, [])
+        existing_rules = self.get_auto_rules(current_cidr)
+        for protocol, port_range in targets:
+            port_rules = [rule for rule in existing_rules
+                          if rule["ip_protocol"].lower() == protocol and rule["port_range"] == port_range]
             desired_rules = [
                 rule for rule in port_rules
                 if rule["source_cidr_ip"] == current_cidr
-                and rule["ip_protocol"].lower() == self.config.ip_protocol.lower()
                 and rule["policy"].lower() == self.config.policy.lower()
             ]
             reusable_rules = [
                 rule for rule in port_rules
                 if rule.get("security_group_rule_id")
-                and rule["ip_protocol"].lower() == self.config.ip_protocol.lower()
                 and rule["policy"].lower() == self.config.policy.lower()
             ]
 
@@ -377,11 +358,11 @@ class SecurityGroupManager:
                 if dry_run:
                     logger.info(
                         f"[试运行] 将更新规则: {rule_id} -> "
-                        f"{self.config.ip_protocol} {port_range} <- {current_cidr}"
+                        f"{protocol} {port_range} <- {current_cidr}"
                     )
                     stats["modified"] += 1
                     target_ready = True
-                elif self.modify_rule_ip(rule_id, current_ip, port_range):
+                elif self.modify_rule_ip(rule_id, current_ip, protocol, port_range):
                     stats["modified"] += 1
                     target_ready = True
                 else:
@@ -390,12 +371,12 @@ class SecurityGroupManager:
             if not desired_rules and not reusable_rules:
                 # 没有可安全复用的规则（包括协议/策略发生变化），先添加目标规则。
                 if dry_run:
-                    logger.info(f"[试运行] 将添加规则: {self.config.ip_protocol} "
+                    logger.info(f"[试运行] 将添加规则: {protocol} "
                                 f"{port_range} <- {current_cidr}")
                     stats["added"] += 1
                     target_ready = True
                 else:
-                    if self.authorize_rule(current_ip, port_range):
+                    if self.authorize_rule(current_ip, protocol, port_range):
                         stats["added"] += 1
                         target_ready = True
                     else:
@@ -473,46 +454,38 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="试运行模式，只显示操作不实际执行")
     args = parser.parse_args()
 
-    # 加载配置
+    settings = configparser.ConfigParser(interpolation=None)
     try:
-        config = Config(args.config)
-    except (FileNotFoundError, ValueError) as e:
-        print(f"配置错误: {e}", file=sys.stderr)
-        sys.exit(1)
+        with open(args.config, encoding="utf-8-sig") as stream:
+            settings.read_file(stream)
+        setup_logging(settings.get("log", "level", fallback="INFO"),
+                      settings.get("log", "file_path", fallback=""))
+        urls = settings.get("ip_detection", "api_urls",
+                            fallback="https://api.ipify.org,https://ifconfig.me,https://ip.sb")
+        current_ip = get_public_ip([u.strip() for u in urls.split(",") if u.strip()],
+                                   settings.getint("ip_detection", "timeout", fallback=10))
+    except (OSError, configparser.Error, ValueError, RuntimeError) as exc:
+        logger.error("启动失败：%s", exc)
+        return 1
 
-    # 配置日志
-    setup_logging(config.log_level, config.log_file or None)
-
-    logger.info("=" * 50)
-    logger.info("阿里云安全组IP自动更新工具 启动")
-    if args.dry_run:
-        logger.info("模式: 试运行 (不会实际修改安全组)")
-    logger.info("=" * 50)
-
-    # 获取公网IP
-    try:
-        current_ip = get_public_ip(config.api_urls, config.timeout)
-    except RuntimeError as e:
-        logger.error(str(e))
-        sys.exit(1)
-
-    # 更新安全组
-    try:
-        manager = SecurityGroupManager(config)
-        stats = manager.update_security_group(current_ip, dry_run=args.dry_run)
-    except Exception as e:
-        logger.error(f"更新安全组失败: {e}")
-        sys.exit(1)
-
-    # 输出统计
-    logger.info("-" * 50)
-    logger.info(f"操作完成 - 添加: {stats['added']}, 更新: {stats['modified']}, "
-                f"删除: {stats['removed']}, "
-                f"跳过: {stats['skipped']}, 错误: {stats['errors']}")
-    if stats["added"] == 0 and stats["modified"] == 0 and stats["removed"] == 0:
-        logger.info("当前IP已在安全组中，无需更新")
-    logger.info("=" * 50)
+    sections = ["aliyun"] + [s for s in settings.sections() if s.startswith("aliyun:")]
+    failed = False
+    for section in sections:
+        try:
+            config = Config(settings, section)
+            logger.info("[%s] %s %s%s", section, config.region_id, config.security_group_id,
+                        "（试运行）" if args.dry_run else "")
+            stats = SecurityGroupManager(config).update_security_group(current_ip, args.dry_run)
+            logger.info("[%s] 新增 %d，修改 %d，删除 %d，跳过 %d，错误 %d", section,
+                        stats["added"], stats["modified"], stats["removed"],
+                        stats["skipped"], stats["errors"])
+            if stats["errors"]:
+                failed = True
+        except Exception as exc:
+            failed = True
+            logger.error("[%s] 更新失败：%s", section, exc)
+    return int(failed)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

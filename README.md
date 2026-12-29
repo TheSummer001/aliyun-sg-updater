@@ -56,6 +56,10 @@ ports              = 22, 80, 443
 
 > 💡 各配置项的获取方式见下方 [配置说明](#-配置说明)
 
+### 多账号安全组
+
+第一台继续使用 `[aliyun]` 和 `[security_group]`。在同一个本地 `config.ini` 中为其他账号添加 `[aliyun:名称]`，填写该账号的凭证、地域、安全组 ID 和端口，格式见示例配置末尾。每次运行只检测一次本机公网 IPv4，然后逐个更新；任一目标失败时进程返回非零退出码。
+
 ### 运行
 
 ```bash
@@ -198,6 +202,7 @@ python sg_updater.py [选项]
       "Action": [
         "ecs:DescribeSecurityGroupAttribute",
         "ecs:AuthorizeSecurityGroup",
+        "ecs:ModifySecurityGroupRule",
         "ecs:RevokeSecurityGroup"
       ],
       "Resource": "*"
